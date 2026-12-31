@@ -6,6 +6,9 @@
 // Matches use real curling structure — 8 stones per team per end,
 // hammer to the team that did not score, blank ends keep the hammer,
 // extra end when tied — with hog-line and free-guard-zone rules live.
+// During play a broadcast House Cam inset magnifies the house at all
+// times, beside a tactical HUD naming the current shot plan, the
+// stones each team has left, and who is counting.
 
 import {
   createFixedStepClock, createRandomKit, createActionInput,
@@ -26,9 +29,9 @@ import {
 import { chooseAiShot } from './ai-skip.js';
 import { createCurlingAudio } from './audio-procedural.js';
 import {
-  VIEW, SHEET_RECT, worldToScreen, screenToWorld, drawSheet, drawStone,
-  drawSweepers, drawSkipInHouse, drawBrushTrail, drawPredictionPath, drawAimMarker,
-  drawPanel, drawButton, roundRectPath,
+  VIEW, SHEET_RECT, TACTICAL_RECT, worldToScreen, screenToWorld, drawSheet,
+  drawStone, drawHouseCam, drawSweepers, drawSkipInHouse, drawBrushTrail,
+  drawPredictionPath, drawAimMarker, drawPanel, drawButton, roundRectPath,
 } from './render-sheet.js';
 
 // ---------------------------------------------------------------- setup
@@ -98,6 +101,8 @@ const S = {
   stepIndex: 0,
   sweepingNow: false,
   aiPlan: null,
+  currentPlan: null, // {kind, label, team} for the tactical HUD
+  livePlan: null, // inferred plan while the player is aiming
   trail: [],
   commentary: 'Welcome to the sheet. Call your shot, skip.',
   history: [],
@@ -161,6 +166,8 @@ function beginEnd() {
   S.deliveredThisEnd = 0;
   S.lastShotReplay = null;
   S.endSummary = null;
+  S.currentPlan = null;
+  S.livePlan = null;
   particles.clear();
   prepareTurn();
 }
@@ -191,6 +198,42 @@ function resetAimForTeam(team) {
   void team;
 }
 
+const PLAN_LABELS = {
+  draw: 'DRAW',
+  guard: 'GUARD',
+  freeze: 'FREEZE',
+  takeout: 'TAKE-OUT',
+  'takeout-rollout': 'PEEL',
+  'hit-and-roll': 'HIT & ROLL',
+  blank: 'BLANK END',
+  through: 'THROUGH',
+  short: 'SHORT',
+  raise: 'RAISE',
+};
+
+/**
+ * Name the shot the player is currently aiming, from the same physics
+ * prediction the dotted line draws: a stone finishing touching theirs
+ * is a freeze, a through stone with hammer on the last rock is a
+ * blank-end play, and so on. The tactical HUD shows this live, so the
+ * plan changes as the aim and weight change.
+ */
+function inferShotPlan(team, prediction) {
+  let kind = classifyShot(S.stones, prediction.stones, prediction.thrownId, team);
+  const thrown = prediction.stones.find((s) => s.id === prediction.thrownId);
+  if (thrown && isInHouse(thrown)) {
+    const touching = prediction.stones.some((s) => s.team !== team
+      && isInHouse(s)
+      && Math.hypot(s.x - thrown.x, s.y - thrown.y) < 1.0);
+    if (touching && kind === 'draw') kind = 'freeze';
+  }
+  if (kind === 'through' && S.match && S.match.hammerTeam === team
+    && S.match.stonesThrown[team] === 7) {
+    kind = 'blank';
+  }
+  return { kind, label: PLAN_LABELS[kind] || kind.toUpperCase(), team };
+}
+
 function releaseShot(team, angle, speed, curl, kindLabel) {
   S.snapshotBefore = cloneStones(S.stones);
   const stone = deliverStone(S.stones, team, angle, speed, curl);
@@ -200,6 +243,13 @@ function releaseShot(team, angle, speed, curl, kindLabel) {
   S.deliveredThisEnd += 1;
   S.phase = 'sliding';
   S.pendingKind = kindLabel || null;
+  if (kindLabel) {
+    S.currentPlan = {
+      kind: kindLabel, label: PLAN_LABELS[kindLabel] || kindLabel.toUpperCase(), team,
+    };
+  } else if (S.livePlan && S.livePlan.team === team) {
+    S.currentPlan = S.livePlan;
+  }
   audio.release();
   if (team === 0) {
     stats.stones += 1;
@@ -224,7 +274,16 @@ function planAiShot() {
     stonesDelivered: S.deliveredThisEnd,
     scoreDiff: match.score[team] - match.score[1 - team],
     endsLeft: Math.max(0, match.totalEnds - match.endNumber + 1),
+    myStonesLeft: 8 - match.stonesThrown[team],
+    oppStonesLeft: 8 - match.stonesThrown[1 - team],
+    endNumber: match.endNumber,
+    totalEnds: match.totalEnds,
   });
+  S.currentPlan = {
+    kind: S.aiPlan.kind,
+    label: PLAN_LABELS[S.aiPlan.kind] || S.aiPlan.kind.toUpperCase(),
+    team,
+  };
   S.aim.angle = S.aiPlan.angle;
   S.aim.weight = speedToWeight(S.aiPlan.speed);
   S.aim.curl = S.aiPlan.curl;
@@ -236,7 +295,7 @@ function aiShouldSweep() {
   if (!S.aiPlan) return false;
   const stone = S.stones.find((s) => s.id === S.thrownId);
   if (!stone || stone.removed) return false;
-  if (S.aiPlan.kind === 'takeout') return false;
+  if (S.aiPlan.kind === 'takeout' || S.aiPlan.kind === 'blank') return false;
   const stopX = stone.x + (stone.vx * stone.vx) / (2 * S.venue.friction);
   return stopX < S.aiPlan.targetX - 0.25 && stone.x < S.aiPlan.targetX;
 }
@@ -606,7 +665,7 @@ function finishReplay() {
 function updateStep() {
   S.time += STEP_SECONDS;
   particles.update(STEP_SECONDS);
-  for (const mark of S.trail) mark.alpha -= STEP_SECONDS * 0.14;
+  for (const mark of S.trail) mark.alpha -= STEP_SECONDS * 0.09;
   S.trail = S.trail.filter((m) => m.alpha > 0);
   if (S.frozenForScreenshot || S.paused) return;
 
@@ -650,14 +709,29 @@ function updateStep() {
         stats.sweepSeconds += STEP_SECONDS;
         if (stats.sweepSeconds >= 30) unlockAchievement('sweeper');
       }
-      if (S.stepIndex % 3 === 0) {
+      if (S.stepIndex % 2 === 0) {
         S.trail.push({
           x: thrown.x + thrown.vx * 0.06,
           y: thrown.y + thrown.vy * 0.06,
           angle: Math.atan2(thrown.vy, thrown.vx),
           alpha: 1,
         });
-        if (S.trail.length > 220) S.trail.shift();
+        if (S.trail.length > 280) S.trail.shift();
+      }
+      // Ice spray off the brushes: fine white particles kicked up
+      // either side of the stone while the sweepers work.
+      const speedNow = Math.max(0.001, stoneSpeed(thrown));
+      const perpX = -thrown.vy / speedNow;
+      const perpY = thrown.vx / speedNow;
+      for (let i = 0; i < 3; i++) {
+        const side = i % 2 === 0 ? 1 : -1;
+        particles.spawn(
+          thrown.x + thrown.vx * 0.08 + perpX * side * 0.35,
+          thrown.y + thrown.vy * 0.08 + perpY * side * 0.35,
+          perpX * side * random.range(0.6, 1.6) - thrown.vx * 0.12,
+          perpY * side * random.range(0.6, 1.6) - thrown.vy * 0.12,
+          random.range(0.3, 0.65), random.range(1.4, 3.0),
+          i === 0 ? '#ffffff' : 'rgba(170,220,250,0.95)');
       }
     }
     const events = stepStones(S.stones, STEP_SECONDS, S.venue,
@@ -843,9 +917,10 @@ function drawToast() {
   text(S.toast.text, 640, 41, 18, '#fff7e0', 'center', 800);
 }
 
-function drawHammerIcon(x, y, colour) {
+function drawHammerIcon(x, y, colour, scale = 1) {
   ctx.save();
   ctx.translate(x, y);
+  ctx.scale(scale, scale);
   ctx.rotate(-0.6);
   ctx.fillStyle = colour;
   roundRectPath(ctx, -4, -4, 30, 8, 3);
@@ -906,16 +981,91 @@ function drawPlayHeader() {
   } else {
     const endLabel = S.match.endNumber > S.match.totalEnds
       ? 'EXTRA END' : `END ${S.match.endNumber} / ${S.match.totalEnds}`;
-    text(endLabel, 640, 28, 20, '#ffffff', 'center', 900);
+    text(endLabel, 640, 27, 25, '#ffffff', 'center', 900);
     const hammerProfile = S.profiles[S.match.hammerTeam];
-    drawHammerIcon(566, 58, '#f4b400');
-    text(`HAMMER: ${hammerProfile.short}`, 660, 58, 16, '#f4b400', 'center', 800);
+    drawHammerIcon(552, 58, '#f4b400');
+    text(`HAMMER: ${hammerProfile.short}`, 668, 58, 19, '#f4b400', 'center', 900);
   }
 }
 
+/**
+ * Tactical HUD under the House Cam: the current shot plan in big type,
+ * each team's stones remaining as filled/hollow stone icons, who holds
+ * the hammer, and who is counting right now. Always on during play.
+ */
+function drawTacticalPanel() {
+  const rect = TACTICAL_RECT;
+  drawPanel(ctx, rect.x, rect.y, rect.w, rect.h, 'rgba(8,26,42,0.96)');
+  const plan = (S.phase === 'aim' && S.livePlan) ? S.livePlan : S.currentPlan;
+  text('SHOT PLAN', rect.x + 16, rect.y + 20, 13, '#7dd3fc', 'left', 900);
+  if (plan) {
+    const team = S.profiles[plan.team];
+    ctx.beginPath();
+    ctx.arc(rect.x + 112, rect.y + 20, 9, 0, Math.PI * 2);
+    ctx.fillStyle = team.primary;
+    ctx.fill();
+    ctx.strokeStyle = team.secondary;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    text(`${team.short} · ${plan.label}`, rect.x + 128, rect.y + 20,
+      23, '#ffffff', 'left', 900);
+  } else {
+    text('—', rect.x + 128, rect.y + 20, 23, '#94a3b8', 'left', 900);
+  }
+
+  const endNow = scoreEnd(S.stones);
+  [0, 1].forEach((teamIndex) => {
+    const rowY = rect.y + 50 + teamIndex * 27;
+    const profile = S.profiles[teamIndex];
+    ctx.beginPath();
+    ctx.arc(rect.x + 22, rowY, 8, 0, Math.PI * 2);
+    ctx.fillStyle = profile.primary;
+    ctx.fill();
+    ctx.strokeStyle = profile.secondary;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    text(profile.short, rect.x + 38, rowY, 16, '#ffffff', 'left', 900);
+    // Stones remaining: filled mini-stones, hollow once thrown.
+    let remaining;
+    if (S.match) remaining = 8 - S.match.stonesThrown[teamIndex];
+    else if (teamIndex === 0) remaining = S.stonesInHand;
+    else remaining = S.stones.filter((s) => s.team === 1 && !s.removed).length;
+    const total = S.match ? 8 : Math.max(remaining, 1);
+    for (let i = 0; i < total; i++) {
+      const cx = rect.x + 92 + i * 19;
+      ctx.beginPath();
+      ctx.arc(cx, rowY, 7, 0, Math.PI * 2);
+      if (i < remaining) {
+        ctx.fillStyle = profile.primary;
+        ctx.fill();
+        ctx.strokeStyle = '#e2f2ff';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cx, rowY, 3, 0, Math.PI * 2);
+        ctx.fillStyle = profile.secondary;
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = 'rgba(226,242,255,0.35)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+    }
+    if (S.match && S.match.hammerTeam === teamIndex) {
+      drawHammerIcon(rect.x + 250, rowY, '#f4b400', 0.62);
+    }
+    if (endNow.scoringTeam === teamIndex) {
+      text(`+${endNow.points}`, rect.x + rect.w - 12, rowY,
+        19, '#f4b400', 'right', 900);
+    }
+  });
+}
+
+// Zones calibrated to the physics: a guard stops around weight 37,
+// a draw to the button around 44, hack weight reaches the back line.
 const WEIGHT_ZONES = [
-  { upTo: 18, label: 'GUARD', colour: '#38bdf8' },
-  { upTo: 48, label: 'DRAW', colour: '#4ade80' },
+  { upTo: 40, label: 'GUARD', colour: '#38bdf8' },
+  { upTo: 52, label: 'DRAW', colour: '#4ade80' },
   { upTo: 62, label: 'HACK', colour: '#facc15' },
   { upTo: 82, label: 'TAKE-OUT', colour: '#fb923c' },
   { upTo: 100, label: 'PEEL', colour: '#f87171' },
@@ -964,9 +1114,9 @@ function drawBottomPanel() {
   if (S.phase === 'aim' || S.phase === 'ai-aim' || S.phase === 'ai-wait') {
     drawWeightMeter();
     text(S.phase === 'aim'
-      ? `${S.profiles[thrower].name} to throw — mouse aims, wheel / ↑↓ weight, Q/E curl`
+      ? `${S.profiles[thrower].name} to throw — aim · weight · Q/E curl`
       : `${S.profiles[thrower].name} skip is calling the shot…`,
-    590, 528, 16, '#ffffff', 'center', 700);
+    590, 526, 16, '#ffffff', 'center', 700);
     if (S.phase === 'aim') {
       addButton(330, 608, 250, 52,
         S.aim.curl > 0 ? 'CURL: LOW SIDE ↷' : 'CURL: HIGH SIDE ↺',
@@ -1130,6 +1280,7 @@ function drawPlayScene() {
       speed: weightToSpeed(S.aim.weight), curl: S.aim.curl,
     }, S.venue);
     drawPredictionPath(ctx, prediction.path);
+    if (S.phase === 'aim') S.livePlan = inferShotPlan(thrower, prediction);
     const aimPoint = S.aimPoint || { x: SHEET.teeX, y: 0 };
     drawAimMarker(ctx, aimPoint, S.profiles[thrower].primary);
     // Ghost stone in the hack, ready to deliver
@@ -1162,6 +1313,17 @@ function drawPlayScene() {
   });
   drawPlayHeader();
   drawBottomPanel();
+  // Broadcast rail: zoomed house inset + tactical HUD, always on.
+  drawHouseCam(ctx, S.stones, S.profiles, {
+    trail: S.trail,
+    countingIds: endNow.countingIds,
+    closestId: endNow.closestId,
+    countingTeam: endNow.scoringTeam,
+    countingPoints: endNow.points,
+    showShotLabel: S.phase === 'aim' || S.phase === 'ai-aim',
+    time: S.time,
+  });
+  drawTacticalPanel();
   drawOverlays();
 }
 
@@ -1388,9 +1550,11 @@ function drawHelpScene() {
     ['Rules', 'Stones short of the hog line untouched come off. Guards in the free-guard'],
     ['', 'zone cannot be removed by the first five stones — the shooter comes off instead.'],
     ['Keys', 'R replay · P/Esc pause · M mute · Enter continue. Touch works throughout.'],
+    ['House Cam', 'The zoomed house inset and shot-plan HUD stay on screen all match:'],
+    ['', 'counting stones ringed in gold, guard zone shaded, plan named live.'],
   ];
   lines.forEach(([label, body], i) => {
-    const y = 128 + i * 46;
+    const y = 122 + i * 42;
     if (label) text(label.toUpperCase(), 64, y, 16, '#f4b400', 'left', 900);
     text(body, 220, y, 18, '#e2f2ff');
   });
@@ -1423,7 +1587,8 @@ function setupScreenshotState(kind) {
     S.scene = 'tournament';
     return;
   }
-  // cover + end: a live end, both teams in the house, brush trail down.
+  // cover + tactical + end: a live end, both teams in the house and
+  // guarding, brush trail down, House Cam and tactical HUD on show.
   S.mode = 'quick';
   S.profiles = [teamById('granite-foxes'), teamById('frost-harbour')];
   S.venue = venueById('kingsway');
@@ -1445,15 +1610,20 @@ function setupScreenshotState(kind) {
   S.stones = [
     createStone(0, 18.95, 0.15), // centre guard
     createStone(1, 19.3, -1.15), // corner guard
-    createStone(0, 21.15, 0.55), // in the house, counting
+    createStone(0, 19.6, 1.5), // corner guard, other side
+    createStone(1, 18.4, 0.95), // long guard
+    createStone(0, 21.15, 0.55), // in the house, second shot
     createStone(1, 21.75, -0.35), // shot rock for now
     createStone(0, 22.35, 1.0),
     createStone(1, 20.55, 1.35),
     createStone(1, 22.7, -1.15),
+    createStone(1, 20.2, -0.55),
+    createStone(0, 22.9, 0.15),
   ];
+  S.stones.forEach((stone, i) => { stone.angle = 0.6 + i * 0.83; });
   S.history = [
     { team: 0, kind: 'guard', label: 'FOX · Guard' },
-    { team: 1, kind: 'draw', label: 'FRH · Draw' },
+    { team: 1, kind: 'freeze', label: 'FRH · Freeze' },
     { team: 0, kind: 'draw', label: 'FOX · Draw' },
   ];
   S.scene = 'play';
@@ -1469,15 +1639,34 @@ function setupScreenshotState(kind) {
     S.phase = 'sliding';
     S.sweepingNow = true;
     S.trail = [];
-    for (let i = 0; i < 26; i++) {
+    for (let i = 0; i < 34; i++) {
       S.trail.push({
         x: 17.72 - i * 0.42,
         y: -0.62 - i * 0.018 + Math.sin(i * 0.7) * 0.05,
         angle: 0.04,
-        alpha: 1 - i / 30,
+        alpha: 1 - i / 38,
       });
     }
+    S.currentPlan = { kind: 'draw', label: 'DRAW', team: 0 };
     S.commentary = 'Drawn around the guard — sweepers are on it, line looks true.';
+  } else if (kind === 'tactical') {
+    // Mid-end decision: laying another guard in front of the house,
+    // prediction dotted, shot plan named live in the tactical HUD.
+    S.phase = 'aim';
+    S.aim.angle = -0.045;
+    S.aim.weight = 36;
+    S.aim.curl = 1;
+    S.aimPoint = { x: 18.2, y: 0.25 };
+    S.trail = [];
+    for (let i = 0; i < 20; i++) {
+      S.trail.push({
+        x: 19.1 - i * 0.42,
+        y: 0.62 - i * 0.012 + Math.sin(i * 0.7) * 0.04,
+        angle: 0.03,
+        alpha: 0.85 - i / 30,
+      });
+    }
+    S.commentary = 'Another guard in front — protect the house and make them come around.';
   } else {
     // end result
     const result = scoreEnd(S.stones);
@@ -1491,6 +1680,7 @@ function setupScreenshotState(kind) {
       { end: 6, scoringTeam: result.scoringTeam, points: result.points, hammerTeam: 1 });
     if (result.scoringTeam >= 0) S.match.score[result.scoringTeam] += result.points;
     S.match.hammerTeam = 1 - result.scoringTeam;
+    S.currentPlan = { kind: 'freeze', label: 'FREEZE', team: 1 };
     S.phase = 'end-result';
     S.commentary = 'Measured twice. The house decides.';
   }
