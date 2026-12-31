@@ -12,17 +12,35 @@ in code.
 
 ## The game
 
-You skip a fictional club against an AI skip who actually reads the house:
-for every shot it builds candidate draws, guards, freezes and take-outs,
-plays each through the same physics you watch, and throws the best one —
-with delivery error scaled by difficulty and the club's rating. Aggressive
-clubs hit; patient clubs guard.
+You skip a fictional club against an AI skip who actually reads the house
+and plays a plan, not just a shot: for every stone it builds candidate
+draws, centre and corner guards, freezes, take-outs, peels and — with
+hammer late in the end — deliberate blank-end plays, runs each through
+the same physics you watch with the hog-line and free-guard-zone rules
+applied, and throws the best one, with delivery error scaled by
+difficulty and the club's rating. The lead without hammer opens with a
+corner guard, guards protect counting stones, freezes answer buried
+shot stones, and a cheap single with hammer is refused in favour of
+blanking the end and keeping the hammer. Aggressive clubs hit; patient
+clubs guard.
+
+The match is presented like a broadcast. A **House Cam** inset magnifies
+the house and guard zone at all times during play — stones in and near
+the house drawn large, counting stones ringed in gold, guard zone shaded
+and labelled, a locator showing which part of the sheet is magnified.
+Beside it a **tactical HUD** names the current shot plan (draw, guard,
+freeze, take-out, peel, blank end) live as you aim, with each team's
+stones remaining, the hammer, and who is counting. The header carries
+the end, score and hammer in big type; hog line, centre line, tee line,
+back line and the free-guard zone are labelled on the ice itself.
 
 Real curling structure throughout: 8 stones per team per end, hammer to
 the team that did not score, blank ends keep the hammer, extra end when
 tied, hog-line violations removed, and the free-guard-zone rule enforced
 for the first five stones. Stones curl more as they slow; sweeping holds
-the line and adds distance, leaving a brush trail on the ice.
+the line and adds distance, leaving a bright brush trail and ice spray
+on the pebbled ice. The granite is speckled, handles cast shadows, and
+the house rings are painted crisp with a button crosshair.
 
 ## Depth, in numbers
 
@@ -38,6 +56,9 @@ the line and adds distance, leaving a brush trail on the ice.
   guard/draw/hack/take-out/peel zones, curl either way, active sweeping;
   draws, guards, take-outs, freezes, raises and hit-and-rolls all emerge
   from the physics
+- **Broadcast presentation**: always-on House Cam zoom inset, tactical
+  shot-plan HUD, stones-remaining icons, labelled lines and guard zone,
+  pebbled ice with frost, scratches and light sheen
 - **24 achievements**, career statistics, versioned local save, last-shot
   replay, per-end shot history and a commentary booth with 40+ lines
 - **Procedural WebAudio**: stone rumble, granite crack, brush hiss,
@@ -63,10 +84,12 @@ One job per file under `game/src/`:
 - `stone-physics.js` — sheet geometry, friction, curl, collisions,
   hog-line and free-guard-zone rules, end scoring
 - `match-rules.js` — ends, hammer, turn order, shot classification
-- `ai-skip.js` — candidate-shot search through the real physics
+- `ai-skip.js` — candidate-shot search through the real physics, with
+  tactical guard/freeze/blank-end valuation
 - `audio-procedural.js` — all sound, synthesised
-- `render-sheet.js` — the rink from above: ice, rings, stones, sweepers
-- `main-game.js` — scenes, modes, input and HUD
+- `render-sheet.js` — the rink from above: pebbled ice, rings, granite
+  stones, sweepers, and the House Cam inset
+- `main-game.js` — scenes, modes, input, tactical HUD and shot plans
 
 The physics, match rules and AI are pure modules with no DOM, so they run
 headless in Node for balance testing (AI vs AI over full ends) exactly as
