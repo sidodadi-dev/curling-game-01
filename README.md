@@ -38,9 +38,24 @@ Real curling structure throughout: 8 stones per team per end, hammer to
 the team that did not score, blank ends keep the hammer, extra end when
 tied, hog-line violations removed, and the free-guard-zone rule enforced
 for the first five stones. Stones curl more as they slow; sweeping holds
-the line and adds distance, leaving a bright brush trail and ice spray
-on the pebbled ice. The granite is speckled, handles cast shadows, and
-the house rings are painted crisp with a button crosshair.
+the line and adds distance, leaving a brush trail and ice spray on the
+pebbled ice. The stones are dark polished granite with a pale running
+band — team colour lives only on the small handle grip, as on a real
+sheet — and the sweepers and skip are player silhouettes skating beside
+the stone, brooms working. The arena has a crowd stand, advertising
+boards, a faint far house at the delivery end, a centre-ice sponsor
+mark under the ice, roof-light reflections and raking pebble texture.
+
+New in this version: a **Season League** (eleven fixtures, one against
+every other club, with a full 12-club table — played, won, lost, points
+for/against, league points — saved between visits; the other five
+matches each round are played off-sheet from club ratings), a **ghost
+trajectory** (the last shot's real dashed path stays on the ice for the
+next skip to read, toggle with G), **per-team shot statistics** in the
+tactical panel (draws/guards/take-outs played and counting percentage
+for both clubs, AI included), and an **ice-wear map** (lanes polish
+glossy as stones run them and bend a stone a touch more late in a
+match, so the sheet visibly changes under you).
 
 ## Depth, in numbers
 
@@ -48,8 +63,13 @@ the house rings are painted crisp with a button crosshair.
   temperaments (Granite Foxes, Silent Pebbles, Ember Jackals, …)
 - **6 rinks** whose ice genuinely changes the physics — friction and curl
   from heavy Old Mill to swingy Glasshouse
-- **5 modes**: Quick Match vs AI, 8-team Tournament (quarter/semi/final
-  bracket), 12 Challenge positions, 6 Practice drills, 2-player local
+- **6 modes**: Quick Match vs AI, 8-team Tournament (quarter/semi/final
+  bracket), Season League (11 fixtures, persistent 12-club table),
+  12 Challenge positions, 6 Practice drills, 2-player local
+- **Ghost trajectory + shot stats + ice wear**: last shot's path left
+  dashed on the ice (G toggles), per-team draw/guard/take-out counts
+  and counting % in the tactical HUD, polished wear lanes that bend
+  stones slightly more as a match goes on
 - **Matches** of 2/4/6/8/10 ends with per-end scoreboard, hammer tracking
   and extra ends
 - **Shot craft**: mouse aim with dotted prediction, weight meter with
@@ -69,7 +89,8 @@ the house rings are painted crisp with a button crosshair.
 - Mouse over the sheet aims; wheel or ↑/↓ sets weight (or drag the meter)
 - Q / E flips the curl; ←/→ fine-aims
 - Space (or RELEASE) throws; then **hold** Space / SWEEP to sweep
-- R replays the last shot · P/Esc pauses · M mutes · Enter continues
+- R replays the last shot · G toggles the ghost line · P/Esc pauses ·
+  M mutes · Enter continues
 - Touch works throughout
 
 ## Source layout
