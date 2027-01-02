@@ -12,9 +12,14 @@ import { SHEET } from './stone-physics.js';
 import { createSeededRandom } from './engine-foundation.js';
 
 export const VIEW = { width: 1280, height: 720 };
-export const SHEET_RECT = { x: 36, y: 92, width: 852, height: 402 };
-export const HOUSE_CAM_RECT = { x: 916, y: 84, w: 328, h: 302 };
-export const TACTICAL_RECT = { x: 916, y: 396, w: 328, h: 98 };
+// v3 layout: the ice starts lower so the advertising boards above and
+// below it are full strips of their own — board lettering can never be
+// clipped by the ice or the scorebug again. The House Cam is a touch
+// shorter and the tactical panel taller (it now carries team shot
+// stats and the ghost-trajectory label as well as the shot plan).
+export const SHEET_RECT = { x: 36, y: 104, width: 852, height: 390 };
+export const HOUSE_CAM_RECT = { x: 916, y: 84, w: 328, h: 268 };
+export const TACTICAL_RECT = { x: 916, y: 362, w: 328, h: 132 };
 const SCALE = SHEET_RECT.width / 25.5;
 
 export function worldToScreen(wx, wy) {
@@ -220,6 +225,22 @@ function iceLayer(venue) {
       ? `rgba(255,255,255,${p.a + 0.08})`
       : `rgba(80,130,175,${p.a})`;
     c.fill();
+    // Pebble shadow grain: a darker twin offset down-right gives the
+    // texture relief, like light raking across real pebbled ice.
+    c.beginPath();
+    c.arc(s.x + 1.1, s.y + 1.3, p.r * 0.7, 0, Math.PI * 2);
+    c.fillStyle = `rgba(70,115,160,${p.a * 0.55})`;
+    c.fill();
+  }
+  // Arena light reflections: soft vertical columns where the roof
+  // lights mirror in the sheet, brightest over the house end.
+  for (const [lx, alpha] of [[150, 0.05], [380, 0.07], [610, 0.06], [790, 0.09]]) {
+    const column = c.createLinearGradient(lx - 55, 0, lx + 55, 0);
+    column.addColorStop(0, 'rgba(255,255,255,0)');
+    column.addColorStop(0.5, `rgba(255,255,255,${alpha})`);
+    column.addColorStop(1, 'rgba(255,255,255,0)');
+    c.fillStyle = column;
+    c.fillRect(lx - 55, 0, 110, SHEET_RECT.height);
   }
   c.lineCap = 'round';
   for (const scratch of SCRATCHES) {
@@ -237,8 +258,44 @@ function iceLayer(venue) {
   return canvas;
 }
 
-/** The full sheet: boards, ice, lines, house, venue branding, labels. */
-export function drawSheet(ctx, venue) {
+// Deterministic crowd: two rows of heads in muted winter colours in
+// the stand above the far boards, generated once like the pebbles.
+const CROWD = (() => {
+  const random = createSeededRandom(424242);
+  const coats = ['#5b7a99', '#7a5b6e', '#4e6e5d', '#8a6d4b', '#546e8a',
+    '#6e5468', '#3f5a74', '#7d7461', '#5d4a6e', '#486581'];
+  return Array.from({ length: 116 }, (_, i) => ({
+    x: 34 + (i % 58) * 15.1 + random() * 5,
+    row: i < 58 ? 0 : 1,
+    coat: coats[Math.floor(random() * coats.length)],
+    skin: ['#e8b98d', '#c98d5f', '#8d5a3b', '#f2c9a0'][Math.floor(random() * 4)],
+  }));
+})();
+
+function drawCrowdStand(ctx) {
+  // Stand fascia behind the heads, then coat + head per spectator.
+  ctx.fillStyle = 'rgba(16,38,58,0.95)';
+  ctx.fillRect(20, 70, 884, 21);
+  for (const fan of CROWD) {
+    const y = 78 + fan.row * 9;
+    ctx.beginPath();
+    ctx.ellipse(fan.x, y + 6, 6.4, 4.2, 0, Math.PI, Math.PI * 2);
+    ctx.fillStyle = fan.coat;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(fan.x, y, 3.9, 0, Math.PI * 2);
+    ctx.fillStyle = fan.skin;
+    ctx.fill();
+  }
+}
+
+/**
+ * The full sheet: crowd stand, advertising boards, ice, lines, house,
+ * venue branding, labels. `options.wear` is the optional ice-wear grid
+ * (polished lanes where stones have run this match), drawn as glossy
+ * worn streaks under the lines.
+ */
+export function drawSheet(ctx, venue, options = {}) {
   // Arena surround
   const gradient = ctx.createLinearGradient(0, 0, 0, VIEW.height);
   gradient.addColorStop(0, '#10293f');
@@ -246,22 +303,82 @@ export function drawSheet(ctx, venue) {
   ctx.fillStyle = gradient;
   ctx.fillRect(0, 0, VIEW.width, VIEW.height);
 
-  // Boards with rink advertising
+  drawCrowdStand(ctx);
+
+  // Boards with rink advertising. The board frame extends 14px beyond
+  // the ice on every side; lettering sits centred in the top and
+  // bottom strips, drawn after the ice so nothing can cover it.
   roundRectPath(ctx, SHEET_RECT.x - 14, SHEET_RECT.y - 14,
     SHEET_RECT.width + 28, SHEET_RECT.height + 28, 18);
   ctx.fillStyle = venue.boards;
   ctx.fill();
-  ctx.fillStyle = 'rgba(255,255,255,0.88)';
-  ctx.font = '800 14px system-ui, sans-serif';
+  ctx.strokeStyle = 'rgba(190,225,250,0.35)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Ice (pre-rendered texture layer)
+  ctx.drawImage(iceLayer(venue), SHEET_RECT.x, SHEET_RECT.y);
+
+  // Ice wear: lanes polished by running stones this match read as
+  // darker glossy streaks. Wear also bends a stone a touch more (the
+  // drift is applied in main-game), so the map is information, not
+  // just decoration.
+  if (options.wear) {
+    const { cols, rows, cells } = options.wear;
+    const cellW = SHEET_RECT.width / cols;
+    const cellH = SHEET_RECT.height / rows;
+    for (let cy = 0; cy < rows; cy++) {
+      for (let cx = 0; cx < cols; cx++) {
+        const wear = cells[cy * cols + cx];
+        if (wear <= 0.04) continue;
+        // Soft overlapping ellipses, not grid blocks: worn lanes
+        // feather into the surrounding pebble like polished ice.
+        const ex = SHEET_RECT.x + (cx + 0.5) * cellW;
+        const ey = SHEET_RECT.y + (cy + 0.5) * cellH;
+        ctx.beginPath();
+        ctx.ellipse(ex, ey, cellW * 1.15, cellH * 0.95, 0, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(80,135,185,${Math.min(0.17, wear * 0.075)})`;
+        ctx.fill();
+      }
+    }
+  }
+
+  // The far house at the delivery end, painted faint under the hack —
+  // a real sheet has a house at both ends, and it fills the quiet
+  // left of the sheet with arena depth instead of blank ice.
+  ctx.save();
+  ctx.globalAlpha = 0.20;
+  const farTee = worldToScreen(3.1, 0);
+  drawHouseRingsAt(ctx, farTee.x, farTee.y, SCALE);
+  ctx.restore();
+  // Centre-ice sponsor mark, watermark-faint like paint under ice.
+  ctx.save();
+  ctx.globalAlpha = 0.10;
+  const mark = worldToScreen(11.4, 0);
+  ctx.beginPath();
+  ctx.arc(mark.x, mark.y, 52, 0, Math.PI * 2);
+  ctx.strokeStyle = '#14344f';
+  ctx.lineWidth = 7;
+  ctx.stroke();
+  ctx.fillStyle = '#14344f';
+  ctx.font = '900 21px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('HOUSE', mark.x, mark.y - 13);
+  ctx.fillText('OF STONE', mark.x, mark.y + 13);
+  ctx.restore();
+
+  // Board advertising, top and bottom strips, fully inside the frame.
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.font = '800 11px system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   const ads = ['HOUSE OF STONE', venue.name.toUpperCase(), 'GRANITE & ICE'];
   ads.forEach((text, i) => {
     ctx.fillText(text, SHEET_RECT.x + 150 + i * 285, SHEET_RECT.y - 7);
+    ctx.fillText(text, SHEET_RECT.x + 150 + i * 285,
+      SHEET_RECT.y + SHEET_RECT.height + 7);
   });
-
-  // Ice (pre-rendered texture layer)
-  ctx.drawImage(iceLayer(venue), SHEET_RECT.x, SHEET_RECT.y);
 
   const topSide = worldToScreen(0, -SHEET.halfWidth).y;
   const bottomSide = worldToScreen(0, SHEET.halfWidth).y;
@@ -371,17 +488,17 @@ function drawBrushMark(ctx, x, y, angle, scale, alpha) {
   ctx.translate(x, y);
   ctx.rotate(angle);
   ctx.scale(scale, scale);
-  // Polished lane: bright cyan wash with a white core and streaks, so
-  // the swept path reads clearly against the pebbled ice.
-  ctx.fillStyle = `rgba(56,165,235,${0.36 * alpha})`;
-  roundRectPath(ctx, -19, -9, 38, 18, 9);
+  // Polished lane: a pale glossy wash with a white core and streaks,
+  // so the swept path reads against the pebbled ice without glowing.
+  ctx.fillStyle = `rgba(125,190,235,${0.26 * alpha})`;
+  roundRectPath(ctx, -19, -8, 38, 16, 8);
   ctx.fill();
-  ctx.fillStyle = `rgba(224,246,255,${0.5 * alpha})`;
-  roundRectPath(ctx, -17, -5, 34, 10, 5);
+  ctx.fillStyle = `rgba(235,248,255,${0.42 * alpha})`;
+  roundRectPath(ctx, -17, -4.5, 34, 9, 4.5);
   ctx.fill();
-  ctx.fillStyle = `rgba(255,255,255,${0.75 * alpha})`;
-  for (let i = -2; i <= 2; i++) ctx.fillRect(-17, i * 4 - 1, 34, 1.8);
-  ctx.strokeStyle = `rgba(2,110,180,${0.5 * alpha})`;
+  ctx.fillStyle = `rgba(255,255,255,${0.6 * alpha})`;
+  for (let i = -1; i <= 1; i++) ctx.fillRect(-17, i * 4 - 0.9, 34, 1.8);
+  ctx.strokeStyle = `rgba(70,140,195,${0.4 * alpha})`;
   ctx.lineWidth = 1.4;
   ctx.beginPath();
   ctx.moveTo(-20, -10); ctx.lineTo(20, -10);
@@ -422,13 +539,16 @@ export function drawStoneAt(ctx, sx, sy, r, stone, team, options = {}) {
   ctx.ellipse(sx + r * 0.18, sy + r * 0.3, r, r * 0.82, 0, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(15,40,60,0.30)';
   ctx.fill();
-  // Granite body
+  // Granite body: dark polished stone, light catching the top-left
+  // shoulder and falling off to a near-black rim — a curling stone is
+  // grey granite, never a coloured disc. Team colour lives only on
+  // the handle, the way it does on a real sheet.
   const body = ctx.createRadialGradient(
-    sx - r * 0.35, sy - r * 0.42, r * 0.18, sx, sy, r);
-  body.addColorStop(0, '#f8fafc');
-  body.addColorStop(0.55, '#ccd6e2');
-  body.addColorStop(0.85, '#93a5ba');
-  body.addColorStop(1, '#6d8098');
+    sx - r * 0.38, sy - r * 0.45, r * 0.12, sx, sy, r);
+  body.addColorStop(0, '#aeb8c4');
+  body.addColorStop(0.45, '#7c8794');
+  body.addColorStop(0.78, '#525c68');
+  body.addColorStop(1, '#333b45');
   ctx.beginPath();
   ctx.arc(sx, sy, r, 0, Math.PI * 2);
   ctx.fillStyle = body;
@@ -443,20 +563,25 @@ export function drawStoneAt(ctx, sx, sy, r, stone, team, options = {}) {
   for (const speck of graniteSpeckles(stone)) {
     ctx.beginPath();
     ctx.arc(speck.x * r, speck.y * r, Math.max(0.7, speck.r * r), 0, Math.PI * 2);
-    ctx.fillStyle = speck.dark ? 'rgba(71,85,105,0.55)' : 'rgba(255,255,255,0.7)';
+    ctx.fillStyle = speck.dark ? 'rgba(18,24,32,0.6)' : 'rgba(240,246,252,0.75)';
     ctx.fill();
   }
   ctx.restore();
   ctx.beginPath();
   ctx.arc(sx, sy, r, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(51,65,85,0.75)';
+  ctx.strokeStyle = 'rgba(15,20,27,0.85)';
   ctx.lineWidth = Math.max(1.2, r * 0.09);
   ctx.stroke();
-  // Running band
+  // Polished running band: the pale ring that actually touches ice.
   ctx.beginPath();
-  ctx.arc(sx, sy, r * 0.78, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(100,116,139,0.6)';
-  ctx.lineWidth = Math.max(1.4, r * 0.11);
+  ctx.arc(sx, sy, r * 0.80, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(205,218,232,0.55)';
+  ctx.lineWidth = Math.max(1.4, r * 0.13);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(sx, sy, r * 0.64, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(20,27,36,0.45)';
+  ctx.lineWidth = Math.max(1, r * 0.07);
   ctx.stroke();
   // Rim highlight, top-left, like arena light catching the granite.
   ctx.beginPath();
@@ -465,33 +590,46 @@ export function drawStoneAt(ctx, sx, sy, r, stone, team, options = {}) {
   ctx.lineWidth = Math.max(1.4, r * 0.12);
   ctx.stroke();
 
-  // Handle in team colours, rotating with the stone's turn: a coloured
-  // cap, two posts and the grip bar across the top, with its own shadow.
+  // Handle in team colours, rotating with the stone's turn. A real
+  // handle is small: a dark steel mount bolted to the top of the
+  // granite, two short posts, and one grip bar. No coloured cap —
+  // the granite stays granite and the grip alone carries the team.
   ctx.save();
   ctx.translate(sx, sy);
   ctx.rotate(stone.angle || 0);
+  // Mount shadow, then the steel mount itself.
   ctx.beginPath();
-  ctx.arc(r * 0.06, r * 0.09, r * 0.42, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(15,23,42,0.28)';
+  ctx.ellipse(r * 0.05, r * 0.10, r * 0.34, r * 0.28, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(10,15,22,0.45)';
   ctx.fill();
   ctx.beginPath();
-  ctx.arc(0, 0, r * 0.42, 0, Math.PI * 2);
+  ctx.ellipse(0, 0, r * 0.34, r * 0.28, 0, 0, Math.PI * 2);
+  const mount = ctx.createRadialGradient(-r * 0.1, -r * 0.1, r * 0.05, 0, 0, r * 0.34);
+  mount.addColorStop(0, '#8b95a3');
+  mount.addColorStop(1, '#3a424d');
+  ctx.fillStyle = mount;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(10,15,22,0.7)';
+  ctx.lineWidth = Math.max(1, r * 0.06);
+  ctx.stroke();
+  // Posts up to the grip.
+  ctx.fillStyle = '#2b333e';
+  ctx.fillRect(-r * 0.30, -r * 0.07, r * 0.11, r * 0.14);
+  ctx.fillRect(r * 0.19, -r * 0.07, r * 0.11, r * 0.14);
+  // Grip bar: team colour, rounded, with a pale top edge where the
+  // arena light catches it and a darker underside.
+  roundRectPath(ctx, -r * 0.46, -r * 0.15, r * 0.92, r * 0.30, r * 0.15);
   ctx.fillStyle = team.primary;
   ctx.fill();
-  ctx.strokeStyle = team.secondary;
-  ctx.lineWidth = Math.max(1.6, r * 0.12);
+  ctx.strokeStyle = 'rgba(10,15,22,0.65)';
+  ctx.lineWidth = Math.max(1, r * 0.07);
   ctx.stroke();
-  ctx.fillStyle = 'rgba(15,23,42,0.6)';
-  ctx.fillRect(-r * 0.44, -r * 0.08, r * 0.14, r * 0.16);
-  ctx.fillRect(r * 0.3, -r * 0.08, r * 0.14, r * 0.16);
-  roundRectPath(ctx, -r * 0.54, -r * 0.16, r * 1.08, r * 0.32, r * 0.16);
-  ctx.fillStyle = team.primary;
+  roundRectPath(ctx, -r * 0.42, -r * 0.14, r * 0.84, r * 0.11, r * 0.055);
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
   ctx.fill();
-  ctx.strokeStyle = 'rgba(15,23,42,0.55)';
-  ctx.lineWidth = 1.2;
-  ctx.stroke();
-  roundRectPath(ctx, -r * 0.54, -r * 0.16, r * 1.08, r * 0.13, r * 0.065);
-  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.beginPath();
+  ctx.arc(0, 0, Math.max(1.2, r * 0.07), 0, Math.PI * 2);
+  ctx.fillStyle = team.secondary;
   ctx.fill();
   ctx.restore();
 
@@ -529,8 +667,10 @@ export function drawStone(ctx, stone, team, options = {}) {
 export function drawHouseCam(ctx, stones, profiles, options = {}) {
   const rect = HOUSE_CAM_RECT;
   const view = { x: rect.x + 10, y: rect.y + 38, w: rect.w - 20, h: rect.h - 66 };
-  // World window: guard zone through the back of the house.
-  const win = { x0: 17.9, x1: 24.65, y0: -2.85, y1: 2.85 };
+  // World window: guard zone through the back of the house, wide
+  // enough that stones sit at a believable size against the rings
+  // instead of looming over them.
+  const win = { x0: 17.3, x1: 25.0, y0: -3.15, y1: 3.15 };
   const scale = Math.min(view.w / (win.x1 - win.x0), view.h / (win.y1 - win.y0));
   const originX = view.x + (view.w - (win.x1 - win.x0) * scale) / 2;
   const originY = view.y + (view.h - (win.y1 - win.y0) * scale) / 2;
@@ -683,9 +823,61 @@ export function drawHouseCam(ctx, stones, profiles, options = {}) {
 }
 
 /**
+ * One top-down player silhouette at screen (x, y) facing (dirX, dirY):
+ * dark trousers trailing behind, a team jacket with a pale chest
+ * stripe, head with a team cap, and a soft contact shadow. Small and
+ * muted on purpose — players frame the stone, they never shout over it.
+ */
+function drawPlayerFigure(ctx, x, y, dirX, dirY, team) {
+  const angle = Math.atan2(dirY, dirX);
+  ctx.beginPath();
+  ctx.ellipse(x + 3, y + 5, 10, 7, angle, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(15,40,60,0.28)';
+  ctx.fill();
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  // Legs in a skating stride, behind the torso.
+  ctx.strokeStyle = '#26313d';
+  ctx.lineWidth = 4.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-4, -3); ctx.lineTo(-13, -7);
+  ctx.moveTo(-4, 3); ctx.lineTo(-12, 8);
+  ctx.stroke();
+  // Jacket torso with a team-colour chest band.
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 9.5, 7.2, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#2e3d4d';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(10,18,28,0.6)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(1.5, 0, 6.5, 7.0, 0, -Math.PI / 2, Math.PI / 2);
+  ctx.fillStyle = team.primary;
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.8)';
+  ctx.fillRect(-1.5, -6.4, 2.2, 12.8);
+  // Head and cap, ahead of the shoulders.
+  ctx.beginPath();
+  ctx.arc(8.5, 0, 4.6, 0, Math.PI * 2);
+  ctx.fillStyle = '#eec39b';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(10,18,28,0.45)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(8.5, 0, 4.6, -Math.PI / 2, Math.PI / 2);
+  ctx.fillStyle = team.primary;
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
  * Two sweepers skating beside the sliding stone, brooms working.
- * Top-down figures: coloured jacket, head, broom sweeping side to side
- * in front of the stone when sweeping is active.
+ * Player silhouettes either side of the stone, brush heads small and
+ * dark on the ice ahead of it, sweeping side to side when active.
  */
 export function drawSweepers(ctx, stone, team, sweeping, time) {
   if (stone.removed) return;
@@ -696,92 +888,88 @@ export function drawSweepers(ctx, stone, team, sweeping, time) {
   const perpX = -dirY;
   const perpY = dirX;
   for (const side of [-1, 1]) {
-    const wx = stone.x + dirX * 0.55 + perpX * side * 0.62;
-    const wy = stone.y + dirY * 0.55 + perpY * side * 0.62;
+    const wx = stone.x + dirX * 0.42 + perpX * side * 0.58;
+    const wy = stone.y + dirY * 0.42 + perpY * side * 0.58;
     const s = worldToScreen(wx, wy);
-    const brushSwing = sweeping ? Math.sin(time * 22 + side) * 11 : side * 4;
-    const brushX = s.x + dirX * 24 + perpX * brushSwing;
-    const brushY = s.y + dirY * 24 + perpY * brushSwing;
-    // Broom shaft + brush head on the ice ahead of the stone
+    const brushSwing = sweeping ? Math.sin(time * 22 + side * 1.7) * 8 : side * 3;
+    const brushX = s.x + dirX * 21 + perpX * (brushSwing - side * 7);
+    const brushY = s.y + dirY * 21 + perpY * (brushSwing - side * 7);
+    // Broom shaft from the player's hands to the brush head.
     ctx.beginPath();
-    ctx.moveTo(s.x, s.y);
+    ctx.moveTo(s.x + dirX * 7, s.y + dirY * 7);
     ctx.lineTo(brushX, brushY);
-    ctx.strokeStyle = '#8d6e63';
-    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = '#6d5a4a';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
     ctx.stroke();
     ctx.save();
     ctx.translate(brushX, brushY);
     ctx.rotate(Math.atan2(dirY, dirX));
-    roundRectPath(ctx, -5, -14, 10, 28, 4);
-    ctx.fillStyle = team.secondary;
+    roundRectPath(ctx, -3.2, -9, 6.4, 18, 3);
+    ctx.fillStyle = '#37424f';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(15,23,42,0.5)';
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-    ctx.restore();
-    // Jacket and head
-    ctx.beginPath();
-    ctx.ellipse(s.x, s.y, 12, 9.5, Math.atan2(dirY, dirX), 0, Math.PI * 2);
     ctx.fillStyle = team.primary;
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(15,23,42,0.45)';
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(s.x - dirX * 4, s.y - dirY * 4, 6, 0, Math.PI * 2);
-    ctx.fillStyle = '#f2c9a0';
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(s.x - dirX * 4, s.y - dirY * 4, 6, Math.PI, Math.PI * 2);
-    ctx.fillStyle = team.secondary;
-    ctx.fill();
+    ctx.fillRect(-3.2, -9, 6.4, 3.4);
+    ctx.restore();
+    drawPlayerFigure(ctx, s.x, s.y, dirX, dirY, team);
   }
 }
 
 /** The skip behind the house, broom down on the ice as the target. */
 export function drawSkipInHouse(ctx, team, time) {
-  const s = worldToScreen(24.45, 0);
-  const brushX = s.x - 34;
-  const brushY = s.y + 16 + Math.sin(time * 2) * 1.5;
+  const s = worldToScreen(24.5, 0);
+  const brushX = s.x - 30;
+  const brushY = s.y + 14 + Math.sin(time * 2) * 1.5;
   // Broom shaft from the skip's hands to the brush head on the ice.
   ctx.beginPath();
-  ctx.moveTo(s.x - 4, s.y + 4);
+  ctx.moveTo(s.x - 8, s.y + 3);
   ctx.lineTo(brushX, brushY);
-  ctx.strokeStyle = '#8d6e63';
-  ctx.lineWidth = 3.5;
+  ctx.strokeStyle = '#6d5a4a';
+  ctx.lineWidth = 2.6;
+  ctx.lineCap = 'round';
   ctx.stroke();
   ctx.save();
   ctx.translate(brushX, brushY);
   ctx.rotate(0.5);
-  roundRectPath(ctx, -5, -13, 10, 26, 4);
-  ctx.fillStyle = team.secondary;
+  roundRectPath(ctx, -3.2, -9, 6.4, 18, 3);
+  ctx.fillStyle = '#37424f';
   ctx.fill();
-  ctx.strokeStyle = 'rgba(15,23,42,0.5)';
-  ctx.lineWidth = 1.2;
+  ctx.fillStyle = team.primary;
+  ctx.fillRect(-3.2, -9, 6.4, 3.4);
+  ctx.restore();
+  // Same player silhouette as the sweepers, facing down the sheet.
+  drawPlayerFigure(ctx, s.x, s.y, -1, 0, team);
+}
+
+/**
+ * Ghost trajectory of the last shot played: a dashed pale line with
+ * small rings where the stone ran, so the next skip can read the line
+ * the ice actually gave. Drawn under the stones, over the ice.
+ */
+export function drawGhostPath(ctx, path, colour) {
+  if (!path || path.length < 2) return;
+  ctx.save();
+  ctx.beginPath();
+  path.forEach((point, i) => {
+    const s = worldToScreen(point.x, point.y);
+    if (i === 0) ctx.moveTo(s.x, s.y);
+    else ctx.lineTo(s.x, s.y);
+  });
+  ctx.setLineDash([3, 7]);
+  ctx.strokeStyle = colour;
+  ctx.globalAlpha = 0.55;
+  ctx.lineWidth = 2.4;
+  ctx.lineCap = 'round';
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const end = worldToScreen(path[path.length - 1].x, path[path.length - 1].y);
+  ctx.beginPath();
+  ctx.arc(end.x, end.y, stonePixelRadius() * 0.9, 0, Math.PI * 2);
+  ctx.strokeStyle = colour;
+  ctx.globalAlpha = 0.7;
+  ctx.lineWidth = 2;
   ctx.stroke();
   ctx.restore();
-  // Jacket and head, facing down the sheet toward the hack.
-  ctx.beginPath();
-  ctx.ellipse(s.x, s.y, 12, 9.5, 0, 0, Math.PI * 2);
-  ctx.fillStyle = team.primary;
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(15,23,42,0.6)';
-  ctx.lineWidth = 1.6;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(s.x, s.y, 12, 4, 0, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(255,255,255,0.75)';
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(s.x - 6, s.y, 6.5, 0, Math.PI * 2);
-  ctx.fillStyle = '#f2c9a0';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(15,23,42,0.5)';
-  ctx.lineWidth = 1.2;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(s.x - 6, s.y, 6.5, Math.PI * 0.5, Math.PI * 1.5);
-  ctx.fillStyle = team.secondary;
-  ctx.fill();
 }
 
 /** Dotted prediction of the shot about to be played. */

@@ -32,6 +32,7 @@ import {
   VIEW, SHEET_RECT, TACTICAL_RECT, worldToScreen, screenToWorld, drawSheet,
   drawStone, drawHouseCam, drawSweepers, drawSkipInHouse, drawBrushTrail,
   drawPredictionPath, drawAimMarker, drawPanel, drawButton, roundRectPath,
+  drawGhostPath,
 } from './render-sheet.js';
 
 // ---------------------------------------------------------------- setup
@@ -52,6 +53,9 @@ const save = createVersionedSave({
       matches: 0, wins: 0, ends: 0, stones: 0, takeouts: 0, draws: 0,
       guards: 0, sweepSeconds: 0, venuesPlayed: [], challengesDone: [],
       achievements: [], drillsFinished: 0,
+      // Season league (v3): null until a season is started, then
+      // { fixtures, round, results, table } — persisted between visits.
+      season: null, seasonsWon: 0,
     },
     settings: {
       teamId: 'granite-foxes', opponentId: 'silent-pebbles',
@@ -63,6 +67,9 @@ const save = createVersionedSave({
 const saved = save.load();
 const stats = saved.stats;
 const settings = saved.settings;
+// Saves from before v3 have no season fields; add them in place.
+if (!('season' in stats)) stats.season = null;
+if (!('seasonsWon' in stats)) stats.seasonsWon = 0;
 const persist = () => save.store({ stats, settings });
 
 const input = createActionInput({
@@ -72,12 +79,13 @@ const input = createActionInput({
   ArrowDown: 'weightDown', KeyS: 'weightDown',
   Space: 'action', KeyQ: 'curlLeft', KeyE: 'curlRight',
   KeyR: 'replay', KeyM: 'mute', KeyP: 'pause', Escape: 'pause',
+  KeyG: 'ghost',
   Enter: 'confirm',
 });
 
 // ------------------------------------------------------------- game state
 const S = {
-  scene: 'menu', // menu | play | tournament | challenges | practice | achievements | help
+  scene: 'menu', // menu | play | tournament | season | challenges | practice | achievements | help
   time: 0,
   buttons: [],
   pointer: { x: 0, y: 0, down: false },
@@ -85,7 +93,7 @@ const S = {
   paused: false,
   frozenForScreenshot: false,
   // play session
-  mode: 'quick', // quick | tournament | challenge | practice | twoplayer
+  mode: 'quick', // quick | tournament | season | challenge | practice | twoplayer
   match: null,
   profiles: [TEAMS[0], TEAMS[1]],
   venue: VENUES[0],
@@ -115,7 +123,44 @@ const S = {
   tournament: null,
   matchContext: { trailedBy3: false, scoredEveryEnd: true },
   replayReturn: null,
+  // v3 depth: ghost trajectory of the last shot (dashed line left on
+  // the ice for the next skip to read), per-team shot statistics for
+  // the match, and the ice-wear map (polished lanes that bend a stone
+  // a touch more as the match wears the sheet).
+  ghostPath: [],
+  ghostTeam: 0,
+  ghostOn: true,
+  shotStats: null,
+  iceWear: null,
 };
+
+const WEAR_COLS = 52;
+const WEAR_ROWS = 18;
+function freshIceWear() {
+  return { cols: WEAR_COLS, rows: WEAR_ROWS, cells: new Float32Array(WEAR_COLS * WEAR_ROWS) };
+}
+function wearAt(wx, wy) {
+  if (!S.iceWear) return 0;
+  const cx = Math.floor((wx / 25.5) * WEAR_COLS);
+  const cy = Math.floor(((wy + 4.9) / 9.8) * WEAR_ROWS);
+  if (cx < 0 || cx >= WEAR_COLS || cy < 0 || cy >= WEAR_ROWS) return 0;
+  return S.iceWear.cells[cy * WEAR_COLS + cx];
+}
+function addWear(wx, wy, amount) {
+  if (!S.iceWear) return;
+  const cx = Math.floor((wx / 25.5) * WEAR_COLS);
+  const cy = Math.floor(((wy + 4.9) / 9.8) * WEAR_ROWS);
+  if (cx < 0 || cx >= WEAR_COLS || cy < 0 || cy >= WEAR_ROWS) return;
+  const index = cy * WEAR_COLS + cx;
+  S.iceWear.cells[index] = Math.min(2.2, S.iceWear.cells[index] + amount);
+}
+function freshShotStats() {
+  const blank = () => ({
+    thrown: 0, draw: 0, guard: 0, freeze: 0, takeout: 0, peel: 0,
+    hitRoll: 0, inHouse: 0, countingAfter: 0,
+  });
+  return [blank(), blank()];
+}
 
 const weightToSpeed = (weight) => 4.5 + (weight / 100) * 11;
 const speedToWeight = (speed) => clamp(((speed - 4.5) / 11) * 100, 0, 100);
@@ -148,6 +193,9 @@ function startMatch({ mode, profileA, profileB, venue, ends, humanTeams }) {
     hammerTeam: random.chance(0.5) ? 0 : 1,
   });
   S.matchContext = { trailedBy3: false, scoredEveryEnd: true };
+  S.ghostPath = [];
+  S.shotStats = freshShotStats();
+  S.iceWear = freshIceWear();
   if (!stats.venuesPlayed.includes(venue.id)) {
     stats.venuesPlayed.push(venue.id);
     if (stats.venuesPlayed.length >= 4) unlockAchievement('ice-tourist');
@@ -238,6 +286,10 @@ function releaseShot(team, angle, speed, curl, kindLabel) {
   S.snapshotBefore = cloneStones(S.stones);
   const stone = deliverStone(S.stones, team, angle, speed, curl);
   S.thrownId = stone.id;
+  // Ghost trajectory starts fresh with every delivery; the finished
+  // line stays on the ice for the next skip until the next release.
+  S.ghostPath = [{ x: stone.x, y: stone.y }];
+  S.ghostTeam = team;
   S.sweepSteps = [];
   S.stepIndex = 0;
   S.deliveredThisEnd += 1;
@@ -314,6 +366,20 @@ function settleShot() {
     team, kind,
     label: `${S.profiles[team].short} · ${SHOT_LABELS[kind] || kind}`,
   });
+  // Per-team shot statistics for the tactical panel: what each club
+  // has actually played this match, and how often it left a stone
+  // counting. Recorded for both teams, AI included.
+  if (!S.shotStats) S.shotStats = freshShotStats();
+  const tally = S.shotStats[team];
+  tally.thrown += 1;
+  if (kind === 'draw') tally.draw += 1;
+  else if (kind === 'guard') tally.guard += 1;
+  else if (kind === 'freeze') tally.freeze += 1;
+  else if (kind === 'takeout') tally.takeout += 1;
+  else if (kind === 'takeout-rollout') tally.peel += 1;
+  else if (kind === 'hit-and-roll') tally.hitRoll += 1;
+  if (thrown && !thrown.removed && isInHouse(thrown)) tally.inHouse += 1;
+  if (scoreEnd(S.stones).scoringTeam === team) tally.countingAfter += 1;
   S.lastShotReplay = {
     before: cloneStones(before),
     after: cloneStones(S.stones),
@@ -423,6 +489,9 @@ function startChallenge(challenge) {
   S.stones = challenge.setup.map((s) => createStone(s.team, s.x, s.y));
   S.stonesInHand = challenge.stonesInHand;
   S.deliveredThisEnd = 99; // free-guard rule does not apply to set pieces
+  S.shotStats = freshShotStats();
+  S.iceWear = freshIceWear();
+  S.ghostPath = [];
   S.trail = [];
   S.history = [];
   S.lastShotReplay = null;
@@ -490,6 +559,9 @@ function startDrill(drill) {
   S.stonesInHand = drill.stones;
   S.drillPoints = 0;
   S.deliveredThisEnd = 99;
+  S.shotStats = freshShotStats();
+  S.iceWear = freshIceWear();
+  S.ghostPath = [];
   S.trail = [];
   S.history = [];
   S.lastShotReplay = null;
@@ -637,6 +709,113 @@ function recordTournamentResult() {
   S.scene = 'tournament';
 }
 
+// ------------------------------------------------------------------ season
+// Season league (v3): eleven fixtures, one against every other club,
+// four ends each. The full 12-club table is kept in the versioned
+// save, so a season survives between visits. When the player finishes
+// a fixture, the other five matches of that round are simulated from
+// club ratings, exactly like the tournament bracket's off-sheet games.
+function blankSeasonTable() {
+  const table = {};
+  for (const team of TEAMS) {
+    table[team.id] = { p: 0, w: 0, l: 0, pf: 0, pa: 0, pts: 0 };
+  }
+  return table;
+}
+
+function startSeason() {
+  const playerId = settings.teamId;
+  const opponents = TEAMS.filter((t) => t.id !== playerId)
+    .sort((a, b) => a.skipSkill - b.skipSkill)
+    .map((t) => t.id);
+  stats.season = {
+    playerId,
+    fixtures: opponents,
+    round: 0,
+    results: [],
+    table: blankSeasonTable(),
+    championId: null,
+  };
+  persist();
+  S.scene = 'season';
+}
+
+function seasonStandings() {
+  const season = stats.season;
+  if (!season) return [];
+  return TEAMS.map((team) => ({ team, ...season.table[team.id] }))
+    .sort((a, b) => b.pts - a.pts
+      || (b.pf - b.pa) - (a.pf - a.pa)
+      || b.pf - a.pf
+      || b.team.skipSkill - a.team.skipSkill);
+}
+
+function recordSeasonResult(table, idA, idB, scoreA, scoreB) {
+  const a = table[idA];
+  const b = table[idB];
+  a.p += 1; b.p += 1;
+  a.pf += scoreA; a.pa += scoreB;
+  b.pf += scoreB; b.pa += scoreA;
+  if (scoreA > scoreB) { a.w += 1; b.l += 1; a.pts += 2; }
+  else { b.w += 1; a.l += 1; b.pts += 2; }
+}
+
+function simulateSeasonRound(season) {
+  // The ten clubs not in the player's fixture pair off by rotation.
+  const others = TEAMS.map((t) => t.id)
+    .filter((id) => id !== season.playerId
+      && id !== season.fixtures[season.round - 1]);
+  const shift = season.round % Math.max(1, others.length - 1);
+  const rotated = others.slice(shift).concat(others.slice(0, shift));
+  for (let i = 0; i + 1 < rotated.length; i += 2) {
+    const a = teamById(rotated[i]);
+    const b = teamById(rotated[i + 1]);
+    const skillA = a.skipSkill + a.leadSkill;
+    const skillB = b.skipSkill + b.leadSkill;
+    const aWins = random.next() < 0.5 + (skillA - skillB) / 220;
+    const winnerScore = 4 + random.int(0, 4);
+    const loserScore = random.int(0, winnerScore - 1);
+    recordSeasonResult(season.table, a.id, b.id,
+      aWins ? winnerScore : loserScore,
+      aWins ? loserScore : winnerScore);
+  }
+}
+
+function playSeasonFixture() {
+  const season = stats.season;
+  if (!season || season.round >= season.fixtures.length) return;
+  startMatch({
+    mode: 'season',
+    profileA: teamById(season.playerId),
+    profileB: teamById(season.fixtures[season.round]),
+    venue: venueById(settings.venueId),
+    ends: 4,
+    humanTeams: [true, false],
+  });
+}
+
+function recordSeasonMatch() {
+  const season = stats.season;
+  if (!season) { S.scene = 'menu'; return; }
+  const opponentId = season.fixtures[season.round];
+  recordSeasonResult(season.table, season.playerId, opponentId,
+    S.match.score[0], S.match.score[1]);
+  season.results.push({
+    opponentId, score: [...S.match.score], won: S.match.winner === 0,
+  });
+  season.round += 1;
+  simulateSeasonRound(season);
+  if (season.round >= season.fixtures.length) {
+    season.championId = seasonStandings()[0].team.id;
+    if (season.championId === season.playerId) {
+      stats.seasonsWon += 1;
+      toast('Season champions! The league table is yours.');
+    }
+  }
+  persist();
+  S.scene = 'season';
+}
+
 // ------------------------------------------------------------------ replay
 function startReplay() {
   if (!S.lastShotReplay || S.phase !== 'aim') return;
@@ -734,6 +913,21 @@ function updateStep() {
           i === 0 ? '#ffffff' : 'rgba(170,220,250,0.95)');
       }
     }
+    // Ghost line + ice wear: sample the running stone's path, polish
+    // the lane it runs in, and let a well-worn lane bend the stone a
+    // touch more with its turn (small, honest, and visible on the
+    // wear map). Sweeping polishes faster than a bare running band.
+    if (thrown && !thrown.removed && stoneSpeed(thrown) > 0) {
+      if (S.stepIndex % 4 === 0 && S.phase === 'sliding') {
+        S.ghostPath.push({ x: thrown.x, y: thrown.y });
+        if (S.ghostPath.length > 220) S.ghostPath.shift();
+      }
+      addWear(thrown.x, thrown.y, S.sweepingNow ? 0.012 : 0.005);
+      const worn = wearAt(thrown.x, thrown.y);
+      if (worn > 0.25) {
+        thrown.vy += (thrown.spin || 0) * worn * 0.010 * STEP_SECONDS;
+      }
+    }
     const events = stepStones(S.stones, STEP_SECONDS, S.venue,
       S.sweepingNow ? S.thrownId : null);
     S.stepIndex += 1;
@@ -784,6 +978,11 @@ function handlePressedActions() {
     if (action === 'curlLeft' && S.phase === 'aim') S.aim.curl = -1;
     if (action === 'curlRight' && S.phase === 'aim') S.aim.curl = 1;
     if (action === 'replay') startReplay();
+    if (action === 'ghost') {
+      S.ghostOn = !S.ghostOn;
+      toast(S.ghostOn ? 'Ghost line on — last shot stays on the ice'
+        : 'Ghost line off');
+    }
     if (action === 'action' && S.scene === 'play' && S.phase === 'aim') {
       releaseHumanShot();
     }
@@ -796,6 +995,7 @@ function handlePressedActions() {
 
 function leaveMatchResult() {
   if (S.mode === 'tournament') recordTournamentResult();
+  else if (S.mode === 'season') recordSeasonMatch();
   else S.scene = 'menu';
 }
 
@@ -1059,6 +1259,22 @@ function drawTacticalPanel() {
         19, '#f4b400', 'right', 900);
     }
   });
+  // Team shot statistics (v3): draws/guards/take-outs played and how
+  // often each club left a stone counting, plus the ghost-line state.
+  const tally = S.shotStats || freshShotStats();
+  const pct = (t) => (t.thrown
+    ? Math.round((t.countingAfter / t.thrown) * 100) : 0);
+  text(`SHOTS D/G/T  ${S.profiles[0].short} ${tally[0].draw}/${tally[0].guard}/`
+    + `${tally[0].takeout + tally[0].peel} · ${S.profiles[1].short} `
+    + `${tally[1].draw}/${tally[1].guard}/${tally[1].takeout + tally[1].peel}`
+    + ` · count ${pct(tally[0])}%/${pct(tally[1])}%`,
+  rect.x + 16, rect.y + 104, 12.5, '#bfe3ff', 'left', 700);
+  text(S.phase === 'sliding'
+    ? 'GHOST: recording this shot line…'
+    : S.ghostOn && S.ghostPath.length > 1
+      ? `GHOST: ${S.profiles[S.ghostTeam].short} last shot on the ice · G toggles`
+      : 'GHOST: press G to show the last shot line',
+  rect.x + 16, rect.y + 122, 12, '#8fb8d8', 'left', 700);
 }
 
 // Zones calibrated to the physics: a guard stops around weight 37,
@@ -1238,7 +1454,8 @@ function drawOverlays() {
     drawEndScoreTable(380, 302);
     text(S.commentary, 640, 432, 17, '#bfe3ff', 'center');
     addButton(500, 462, 280, 56,
-      S.mode === 'tournament' ? 'BACK TO BRACKET' : 'BACK TO MENU',
+      S.mode === 'tournament' ? 'BACK TO BRACKET'
+        : S.mode === 'season' ? 'BACK TO LEAGUE TABLE' : 'BACK TO MENU',
       leaveMatchResult, { colour: '#c1121f' });
   }
   if (S.phase === 'done' && S.mode === 'challenge') {
@@ -1271,7 +1488,10 @@ function drawOverlays() {
 }
 
 function drawPlayScene() {
-  drawSheet(ctx, S.venue);
+  drawSheet(ctx, S.venue, { wear: S.iceWear });
+  if (S.ghostOn && S.phase !== 'sliding') {
+    drawGhostPath(ctx, S.ghostPath, S.profiles[S.ghostTeam].primary);
+  }
   drawBrushTrail(ctx, S.trail);
   const thrower = currentThrowerTeam();
   if ((S.phase === 'aim' || S.phase === 'ai-aim') && thrower >= 0) {
@@ -1357,6 +1577,10 @@ function drawMenuScene() {
       venue, ends: settings.ends, humanTeams: [true, false],
     })],
     ['TOURNAMENT', '8 teams · quarter, semi, final', startTournament],
+    ['SEASON LEAGUE', stats.season && !stats.season.championId
+      ? `round ${stats.season.round + 1} of 11 · table saved`
+      : '11 fixtures · 12-club table · saved',
+    () => { S.scene = 'season'; }],
     ['CHALLENGES', `12 set-piece ends · ${stats.challengesDone.length} done`,
       () => { S.scene = 'challenges'; }],
     ['PRACTICE DRILLS', '6 drills for weight and line',
@@ -1369,11 +1593,11 @@ function drawMenuScene() {
     })],
   ];
   modes.forEach(([label, sub, action], i) => {
-    addButton(64, 152 + i * 86, 400, 72, label, action,
+    addButton(64, 148 + i * 76, 400, 64, label, action,
       { sublabel: sub, colour: i === 0 ? '#c1121f' : undefined });
   });
-  addButton(64, 592, 192, 52, 'ACHIEVEMENTS', () => { S.scene = 'achievements'; });
-  addButton(272, 592, 192, 52, 'HOW TO PLAY', () => { S.scene = 'help'; });
+  addButton(64, 612, 192, 48, 'ACHIEVEMENTS', () => { S.scene = 'achievements'; });
+  addButton(272, 612, 192, 48, 'HOW TO PLAY', () => { S.scene = 'help'; });
 
   // Setup panel
   drawPanel(ctx, 512, 152, 704, 492);
@@ -1471,6 +1695,93 @@ function drawTournamentScene() {
   addButton(64, 664, 180, 48, 'MENU', () => { S.scene = 'menu'; });
 }
 
+function drawSeasonScene() {
+  drawSheet(ctx, venueById(settings.venueId));
+  ctx.fillStyle = 'rgba(5,16,27,0.92)';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  text('SEASON LEAGUE', 64, 56, 42, '#ffffff', 'left', 900);
+  const season = stats.season;
+  if (!season) {
+    text('Eleven fixtures — one against every other club, four ends each.',
+      66, 100, 19, '#bfe3ff');
+    text('The 12-club table is saved between visits. Two points a win; '
+      + 'the other five matches each round are played off-sheet.',
+    66, 128, 17, '#8fb8d8');
+    addButton(64, 168, 420, 64, `START SEASON AS ${teamById(settings.teamId).name.toUpperCase()}`,
+      startSeason, { colour: '#c1121f', sublabel: 'fixtures ordered weakest to strongest' });
+    addButton(64, 648, 200, 50, 'BACK', () => { S.scene = 'menu'; });
+    return;
+  }
+  const player = teamById(season.playerId);
+  const finished = season.round >= season.fixtures.length;
+  text(finished
+    ? `Season complete — ${teamById(season.championId).name} are champions.`
+    : `Round ${season.round + 1} of ${season.fixtures.length} · `
+      + `${player.name} (you) · table saved automatically`,
+  66, 98, 18, '#bfe3ff');
+  // League table, left.
+  drawPanel(ctx, 64, 126, 640, 470);
+  const cols = [['#', 88], ['CLUB', 128], ['P', 430], ['W', 472],
+    ['L', 514], ['PF', 556], ['PA', 600], ['PTS', 652]];
+  cols.forEach(([label, x]) => text(label, x, 152, 14, '#7dd3fc',
+    label === 'CLUB' ? 'left' : 'center', 900));
+  seasonStandings().forEach((row, i) => {
+    const y = 186 + i * 34;
+    const isPlayer = row.team.id === season.playerId;
+    if (isPlayer) {
+      roundRectPath(ctx, 76, y - 15, 616, 30, 8);
+      ctx.fillStyle = 'rgba(193,18,31,0.35)';
+      ctx.fill();
+    }
+    text(String(i + 1), 88, y, 16, i === 0 ? '#f4b400' : '#dbeafe', 'center', 900);
+    ctx.beginPath(); ctx.arc(112, y, 8, 0, Math.PI * 2);
+    ctx.fillStyle = row.team.primary; ctx.fill();
+    text(row.team.name + (isPlayer ? ' (you)' : ''), 128, y, 17,
+      '#ffffff', 'left', isPlayer ? 900 : 600);
+    text(String(row.p), 430, y, 16, '#dbeafe', 'center', 700);
+    text(String(row.w), 472, y, 16, '#4ade80', 'center', 700);
+    text(String(row.l), 514, y, 16, '#f87171', 'center', 700);
+    text(String(row.pf), 556, y, 16, '#dbeafe', 'center', 700);
+    text(String(row.pa), 600, y, 16, '#dbeafe', 'center', 700);
+    text(String(row.pts), 652, y, 18, '#f4b400', 'center', 900);
+  });
+  // Fixtures and results, right.
+  drawPanel(ctx, 728, 126, 488, 470);
+  text('YOUR FIXTURES', 756, 152, 15, '#7dd3fc', 'left', 900);
+  season.fixtures.forEach((opponentId, i) => {
+    const y = 186 + i * 34;
+    const result = season.results[i];
+    const opponent = teamById(opponentId);
+    text(`R${i + 1}`, 756, y, 14, '#8fb8d8', 'left', 800);
+    ctx.beginPath(); ctx.arc(796, y, 7, 0, Math.PI * 2);
+    ctx.fillStyle = opponent.primary; ctx.fill();
+    text(opponent.name, 812, y, 16,
+      result ? (result.won ? '#4ade80' : '#f87171') : '#ffffff',
+      'left', i === season.round ? 900 : 600);
+    text(result ? `${result.score[0]}–${result.score[1]} ${result.won ? 'W' : 'L'}`
+      : i === season.round ? 'NEXT' : '—',
+    1188, y, 15, result ? '#f4b400' : '#7dd3fc', 'right', 900);
+  });
+  if (finished) {
+    text(season.championId === season.playerId
+      ? 'CHAMPIONS! Start a new season to defend it.'
+      : `${teamById(season.championId).name} take the league.`,
+    640, 628, 24, '#f4b400', 'center', 900);
+    addButton(430, 656, 420, 52, 'START NEW SEASON', startSeason,
+      { colour: '#c1121f' });
+  } else {
+    const next = teamById(season.fixtures[season.round]);
+    addButton(430, 624, 420, 60,
+      `PLAY ROUND ${season.round + 1} vs ${next.name.toUpperCase()}`,
+      playSeasonFixture,
+      { colour: '#c1121f', sublabel: '4 ends · winner takes 2 points' });
+  }
+  addButton(64, 640, 180, 52, 'MENU', () => { S.scene = 'menu'; });
+  if (!finished && season.round > 0) {
+    addButton(1036, 640, 180, 52, 'RESTART', startSeason);
+  }
+}
+
 function drawChallengeListScene() {
   drawSheet(ctx, venueById(settings.venueId));
   ctx.fillStyle = 'rgba(5,16,27,0.9)';
@@ -1549,12 +1860,15 @@ function drawHelpScene() {
     ['Hammer', 'Last stone of the end. Score and you give it up; blank and you keep it.'],
     ['Rules', 'Stones short of the hog line untouched come off. Guards in the free-guard'],
     ['', 'zone cannot be removed by the first five stones — the shooter comes off instead.'],
-    ['Keys', 'R replay · P/Esc pause · M mute · Enter continue. Touch works throughout.'],
+    ['Keys', 'R replay · G ghost line · P/Esc pause · M mute · Enter continue.'],
     ['House Cam', 'The zoomed house inset and shot-plan HUD stay on screen all match:'],
     ['', 'counting stones ringed in gold, guard zone shaded, plan named live.'],
+    ['Ghost', 'The dashed line is the last shot\'s real path — read the ice from it.'],
+    ['Season', '11 fixtures, 12-club table saved between visits, 2 points a win.'],
+    ['Ice wear', 'Lanes polish as stones run and bend a touch more late in a match.'],
   ];
   lines.forEach(([label, body], i) => {
-    const y = 122 + i * 42;
+    const y = 118 + i * 36;
     if (label) text(label.toUpperCase(), 64, y, 16, '#f4b400', 'left', 900);
     text(body, 220, y, 18, '#e2f2ff');
   });
@@ -1569,6 +1883,25 @@ function setupScreenshotState(kind) {
   S.frozenForScreenshot = true;
   if (kind === 'menu') {
     S.scene = 'menu';
+    return;
+  }
+  if (kind === 'season') {
+    // Mid-season: five rounds played, player second, table tight.
+    startSeason();
+    const season = stats.season;
+    const playerId = season.playerId;
+    const scripted = [
+      [6, 2, true], [5, 4, true], [3, 5, false], [7, 3, true], [4, 4, true],
+    ];
+    scripted.forEach(([pf, pa, won], i) => {
+      const opponentId = season.fixtures[i];
+      const score = won ? [Math.max(pf, pa + 1), Math.min(pf, pa)] : [pf, pa];
+      recordSeasonResult(season.table, playerId, opponentId, score[0], score[1]);
+      season.results.push({ opponentId, score, won });
+      season.round = i + 1;
+      simulateSeasonRound(season);
+    });
+    S.scene = 'season';
     return;
   }
   if (kind === 'tournament') {
@@ -1626,12 +1959,31 @@ function setupScreenshotState(kind) {
     { team: 1, kind: 'freeze', label: 'FRH · Freeze' },
     { team: 0, kind: 'draw', label: 'FOX · Draw' },
   ];
+  S.shotStats = [
+    { thrown: 5, draw: 2, guard: 2, freeze: 0, takeout: 1, peel: 0, hitRoll: 0, inHouse: 3, countingAfter: 3 },
+    { thrown: 6, draw: 2, guard: 2, freeze: 1, takeout: 1, peel: 0, hitRoll: 0, inHouse: 4, countingAfter: 3 },
+  ];
+  S.iceWear = freshIceWear();
+  for (let i = 0; i < 90; i++) {
+    addWear(4 + i * 0.2, Math.sin(i * 0.16) * 0.55, 0.16);
+    addWear(6 + i * 0.17, 0.8 + Math.cos(i * 0.13) * 0.4, 0.10);
+  }
+  S.ghostPath = [];
+  for (let i = 0; i <= 40; i++) {
+    S.ghostPath.push({
+      x: 2.4 + i * 0.47,
+      y: -0.95 + i * 0.028 + Math.sin(i * 0.22) * 0.10,
+    });
+  }
+  S.ghostTeam = 1;
   S.scene = 'play';
   if (kind === 'cover') {
-    // A draw in flight with sweepers working and a brush trail behind it.
-    const sliding = createStone(0, 17.9, -0.62);
+    // The selling moment: a draw at full slide just short of the
+    // house, sweepers working either side, brush trail behind it,
+    // shot rock blue and the score 4–3 in the sixth with hammer.
+    const sliding = createStone(0, 18.55, -0.48);
     sliding.vx = 5.3;
-    sliding.vy = 0.28;
+    sliding.vy = 0.30;
     sliding.spin = 1;
     sliding.angle = 0.9;
     S.stones.push(sliding);
@@ -1641,8 +1993,8 @@ function setupScreenshotState(kind) {
     S.trail = [];
     for (let i = 0; i < 34; i++) {
       S.trail.push({
-        x: 17.72 - i * 0.42,
-        y: -0.62 - i * 0.018 + Math.sin(i * 0.7) * 0.05,
+        x: 18.37 - i * 0.42,
+        y: -0.48 - i * 0.016 + Math.sin(i * 0.7) * 0.05,
         angle: 0.04,
         alpha: 1 - i / 38,
       });
@@ -1692,6 +2044,7 @@ function draw() {
   if (S.scene === 'menu') drawMenuScene();
   else if (S.scene === 'play') drawPlayScene();
   else if (S.scene === 'tournament') drawTournamentScene();
+  else if (S.scene === 'season') drawSeasonScene();
   else if (S.scene === 'challenges') drawChallengeListScene();
   else if (S.scene === 'practice') drawPracticeListScene();
   else if (S.scene === 'achievements') drawAchievementsScene();
@@ -1722,7 +2075,20 @@ window.__houseOfStone = {
     stonesInPlay: S.stones.filter((s) => !s.removed).length,
     thrower: S.scene === 'play' ? currentThrowerTeam() : null,
     commentary: S.commentary,
+    paused: S.paused,
+    ghostPoints: S.ghostPath.length,
+    shotStats: S.shotStats,
+    season: stats.season ? {
+      round: stats.season.round,
+      fixtures: stats.season.fixtures.length,
+      championId: stats.season.championId,
+      leader: seasonStandings()[0]?.team.id || null,
+    } : null,
   }),
+  startSeason: () => startSeason(),
+  playSeasonFixture: () => playSeasonFixture(),
+  togglePause: () => { S.paused = !S.paused; },
+  leaveMatchResult: () => leaveMatchResult(),
   startQuickMatch: (ends = 2) => startMatch({
     mode: 'quick', profileA: teamById(settings.teamId),
     profileB: teamById(settings.opponentId),
